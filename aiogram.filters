@@ -1,0 +1,178 @@
+import asyncio
+import os
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from dotenv import load_dotenv
+
+from game_logic import (
+    buy_lot_with_haggle,
+    check_lot_market,
+    format_lot_card,
+    get_lot_by_id,
+    inspect_lot,
+    load_config,
+    next_turn,
+    sell_first_item,
+)
+from storage import get_player, save_player
+
+load_dotenv()
+TOKEN = os.getenv("BOT_TOKEN", "")
+
+config = load_config()
+dp = Dispatcher()
+
+
+def status_header(player: dict) -> str:
+    return (
+        f"Ход: *{player['turn']}* | Баланс: *{player['balance']} у.е.* | "
+        f"ОД: *{player['ap']}* | Реп: *{player['reputation']}* | На руках: *{len(player['inventory'])}*"
+    )
+
+
+def main_menu_kb(lots: list) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=lot["title"][:36], callback_data=f"view:{lot['id']}")]
+        for lot in lots
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(text="💸 Слить первый лот", callback_data="sell"),
+            InlineKeyboardButton(text="⏭ Следующий ход", callback_data="next_turn"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def lot_actions_kb(lot_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔎 Осмотр (-1 ОД)", callback_data=f"inspect:{lot_id}"),
+                InlineKeyboardButton(text="📡 Пробив (-1 ОД)", callback_data=f"check:{lot_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="🤝 Торг -10%", callback_data=f"buy_haggle:{lot_id}"),
+                InlineKeyboardButton(text="⚡ Взять сразу", callback_data=f"buy_fast:{lot_id}"),
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад к лотам", callback_data="back")],
+        ]
+    )
+
+
+@dp.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    player = get_player(message.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    text = f"{status_header(player)}\n\nВыбирай лот для разведки или сделки:"
+    await message.answer(text, parse_mode="Markdown", reply_markup=main_menu_kb(config["lots"]))
+
+
+@dp.callback_query(F.data == "back")
+async def cb_back(callback: CallbackQuery) -> None:
+    player = get_player(callback.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    await callback.message.edit_text(
+        f"{status_header(player)}\n\nВыбирай лот:",
+        parse_mode="Markdown",
+        reply_markup=main_menu_kb(config["lots"]),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("view:"))
+async def cb_view_lot(callback: CallbackQuery) -> None:
+    lot_id = callback.data.split(":", 1)[1]
+    lot = get_lot_by_id(config, lot_id)
+    player = get_player(callback.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    if not lot:
+        await callback.answer("Лот не найден", show_alert=True)
+        return
+    text = f"{status_header(player)}\n\n{format_lot_card(lot, player)}"
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=lot_actions_kb(lot_id))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("inspect:"))
+async def cb_inspect(callback: CallbackQuery) -> None:
+    lot_id = callback.data.split(":", 1)[1]
+    lot = get_lot_by_id(config, lot_id)
+    player = get_player(callback.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    ok, msg = inspect_lot(player, lot)
+    save_player(player)
+    await callback.answer(msg[:190], show_alert=not ok)
+    text = f"{status_header(player)}\n\n{format_lot_card(lot, player)}\n\n_{msg}_"
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=lot_actions_kb(lot_id))
+
+
+@dp.callback_query(F.data.startswith("check:"))
+async def cb_check(callback: CallbackQuery) -> None:
+    lot_id = callback.data.split(":", 1)[1]
+    lot = get_lot_by_id(config, lot_id)
+    player = get_player(callback.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    ok, msg = check_lot_market(player, lot)
+    save_player(player)
+    await callback.answer(msg[:190], show_alert=not ok)
+    text = f"{status_header(player)}\n\n{format_lot_card(lot, player)}\n\n_{msg}_"
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=lot_actions_kb(lot_id))
+
+
+@dp.callback_query(F.data.startswith("buy_haggle:"))
+async def cb_buy_haggle(callback: CallbackQuery) -> None:
+    lot_id = callback.data.split(":", 1)[1]
+    lot = get_lot_by_id(config, lot_id)
+    player = get_player(callback.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    ok, msg = buy_lot_with_haggle(player, lot, discount_pct=10)
+    save_player(player)
+    await callback.answer(msg[:190], show_alert=not ok)
+    text = f"{status_header(player)}\n\n{msg}"
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=main_menu_kb(config["lots"]))
+
+
+@dp.callback_query(F.data.startswith("buy_fast:"))
+async def cb_buy_fast(callback: CallbackQuery) -> None:
+    lot_id = callback.data.split(":", 1)[1]
+    lot = get_lot_by_id(config, lot_id)
+    player = get_player(callback.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    ok, msg = buy_lot_with_haggle(player, lot, discount_pct=0)
+    save_player(player)
+    await callback.answer(msg[:190], show_alert=not ok)
+    text = f"{status_header(player)}\n\n{msg}"
+    await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=main_menu_kb(config["lots"]))
+
+
+@dp.callback_query(F.data == "sell")
+async def cb_sell(callback: CallbackQuery) -> None:
+    player = get_player(callback.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    ok, msg = sell_first_item(player)
+    save_player(player)
+    await callback.answer(msg[:190], show_alert=not ok)
+    await callback.message.edit_text(
+        f"{status_header(player)}\n\n{msg}",
+        parse_mode="Markdown",
+        reply_markup=main_menu_kb(config["lots"]),
+    )
+
+
+@dp.callback_query(F.data == "next_turn")
+async def cb_next_turn(callback: CallbackQuery) -> None:
+    player = get_player(callback.from_user.id, config["start_balance"], config["max_ap_per_turn"])
+    msg = next_turn(player, config["max_ap_per_turn"])
+    save_player(player)
+    await callback.answer(msg)
+    await callback.message.edit_text(
+        f"{status_header(player)}\n\n{msg}",
+        parse_mode="Markdown",
+        reply_markup=main_menu_kb(config["lots"]),
+    )
+
+
+async def main() -> None:
+    if not TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN в окружении или .env")
+    bot = Bot(token=TOKEN)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
